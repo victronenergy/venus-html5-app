@@ -8,11 +8,14 @@ import { useWindowSize } from "../../utils/hooks/use-window-size"
 import Paginator from "../ui/Paginator"
 import { useBrowserFeatures, WebGLDiagnostics } from "../../utils/hooks/use-browser-features"
 import Button from "../ui/Button"
+import packageInfo from "../../../../../package.json"
+import { BUILD_TIMESTAMP } from "../../utils/constants/generic"
 
 const DiagnosticsView = () => {
   const mqtt = useMqtt()
   const windowSize = useWindowSize()
   const browserFeatures = useBrowserFeatures()
+  const [stressArmed, setStressArmed] = useState(false)
   // Re-render to sync button label when diagConsole visibility changes (including [Close])
   const [, forceUpdate] = useState(0)
   useEffect(() => {
@@ -22,10 +25,39 @@ const DiagnosticsView = () => {
     }
   }, [])
 
+  useEffect(() => {
+    if (window.memProbe) {
+      window.memProbe.onStateChange(() => forceUpdate((n) => n + 1))
+      return () => window.memProbe?.onStateChange(null)
+    }
+  }, [])
+
   const toggleDiagConsole = () => {
     if (window.diagConsole) {
       window.diagConsole.toggle()
     }
+  }
+
+  const runMemProbe = () => {
+    window.memProbe?.run({
+      page: `${packageInfo.version} ${process.env.REACT_APP_WHITELABEL} ${BUILD_TIMESTAMP}`,
+      notes: getMemProbeNotes(browserFeatures),
+    })
+  }
+
+  // The stress test accumulates allocations and then writes to them, so it can
+  // take the device down -- it has rebooted a Garmin GPSMAP A12 outright. That
+  // is sometimes the answer, but it must not be one tap away. Not
+  // window.confirm() either, which renders unpredictably in the QtWebEngine and
+  // WPE shells these MFDs run -- a label swap cannot fail.
+  const armStressTest = () => {
+    if (!stressArmed) {
+      setStressArmed(true)
+      setTimeout(() => setStressArmed(false), 5000)
+      return
+    }
+    setStressArmed(false)
+    window.memProbe?.runCommitted()
   }
 
   const connectionDiagnostics = (
@@ -50,6 +82,31 @@ const DiagnosticsView = () => {
             </Button>
           ),
         },
+        {
+          // One row with two buttons rather than two rows: this table does not
+          // paginate internally and the page clips what overflows, so on a
+          // short MFD viewport an extra row becomes unreachable.
+          property: translate("diagnostics.device.memProbe"),
+          value: (
+            <div className={"flex flex-row flex-wrap gap-2"}>
+              <Button onClick={runMemProbe} size="md" disabled={window.memProbe?.isRunning()}>
+                {window.memProbe?.isRunning()
+                  ? translate("diagnostics.device.memProbeRunning")
+                  : translate("diagnostics.device.runMemProbe")}
+              </Button>
+              <Button
+                onClick={armStressTest}
+                size="md"
+                variant="transparent"
+                disabled={!window.memProbe?.hasResult() || window.memProbe?.isRunning()}
+              >
+                {stressArmed
+                  ? translate("diagnostics.device.stressMemProbeArm")
+                  : translate("diagnostics.device.stressMemProbe")}
+              </Button>
+            </div>
+          ),
+        },
       ]}
     />
   )
@@ -65,6 +122,21 @@ const DiagnosticsView = () => {
     </MainLayout>
   )
 }
+
+// What the probe cannot see from plain ES5. wasm-feature-detect's verdict is
+// the reason gui-v2 is refused on three of the four bench MFDs, so it belongs
+// in the same screenshot as the memory numbers. The page is also not clean:
+// useBrowserFeatures has already taken 50MB for its own check and holds a
+// WebGL context that is only released where WEBGL_lose_context exists.
+const getMemProbeNotes = (browserFeatures: {
+  isGuiV2Supported: boolean
+  missingFeatures: string[]
+  webglDiagnostics: WebGLDiagnostics | null
+}) => [
+  `gui-v2 supported ${browserFeatures.isGuiV2Supported ? "yes" : "no"}`,
+  `missing ${browserFeatures.missingFeatures.length ? browserFeatures.missingFeatures.join(", ") : "nothing"}`,
+  `webgl ${browserFeatures.webglDiagnostics?.contextType ?? "none"}`,
+]
 
 const getColorSchemePreferences = () => {
   const prefersDarkMode = window.matchMedia("(prefers-color-scheme: dark)").matches

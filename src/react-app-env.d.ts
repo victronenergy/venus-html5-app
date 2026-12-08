@@ -87,6 +87,27 @@ interface DiagConsole {
   hookIframe(iframe: HTMLIFrameElement): () => void
 }
 
+interface MemProbeOptions {
+  // One line of provenance for the log header, e.g. app version and build date.
+  page?: string
+  // Facts the probe cannot see from plain ES5, such as the wasm-feature-detect
+  // verdict, so that one screenshot documents the device completely.
+  notes?: string[]
+  // Log every allocation attempt, not just one line per shape. Off by default:
+  // a run makes ~100 attempts and the console only keeps 100 entries.
+  verbose?: boolean
+}
+
+interface MemProbe {
+  run(opts?: MemProbeOptions): boolean
+  runCommitted(opts?: MemProbeOptions): boolean
+  isRunning(): boolean
+  getPhase(): string
+  hasResult(): boolean
+  onStateChange(fn: (() => void) | null): void
+}
+
 interface Window {
   diagConsole?: DiagConsole
+  memProbe?: MemProbe
 }
