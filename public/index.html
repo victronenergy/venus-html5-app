@@ -392,6 +392,8 @@
   var COMMIT_CAP_MB = 768;
   var COMMIT_CHUNK = 2048;          // strides per event-loop turn
   var COMMIT_PAUSE_MS = 1000;
+  var COMMIT_SETTLE_MS = 3000;      // let the engine reclaim before committing
+  var COMMIT_RETRIES = 3;
   var TOUCH_STRIDE = 4096;          // the OS page, not the 64KB wasm page
 
   var _hasWasm = typeof WebAssembly !== "undefined";
@@ -603,7 +605,11 @@
       say("cumulative 16MB blocks " + blocks.length + " blocks = " + mbBytes(total)
         + " MB (reserve only) " + why);
       _sink += total;
+      // Drop the array itself, not just its contents: whatever runs next has
+      // to wait for the engine to reclaim all of this, and on the Furuno and
+      // the Simrad that takes seconds, not milliseconds.
       blocks.length = 0;
+      blocks = null;
       done();
     }
 
@@ -649,6 +655,7 @@
     say("commit cap " + capMb + " MB, step " + COMMIT_STEP_MB + " MB, one byte every "
       + TOUCH_STRIDE + " B" + jsHeap());
     var sizeMb = COMMIT_STEP_MB;
+    var retries = 0;
 
     function attempt() {
       say("commit attempting " + sizeMb + " MB ...");
@@ -656,6 +663,19 @@
       try {
         buf = new ArrayBuffer(sizeMb * 1048576);
       } catch (e) {
+        // A refusal on the very first and smallest step is far more likely to
+        // mean the cumulative blocks have not been reclaimed yet than that the
+        // device cannot spare 32MB. Both the Furuno and the Simrad reported
+        // exactly that on 2026-12-08, which made their commit figures
+        // measurements of the probe rather than of the device. Wait and retry
+        // before believing it.
+        if (sizeMb === COMMIT_STEP_MB && retries < COMMIT_RETRIES) {
+          retries++;
+          say("commit " + sizeMb + " MB refused, retry " + retries + "/" + COMMIT_RETRIES
+            + " in " + (COMMIT_SETTLE_MS / 1000) + "s (waiting for memory to be released)");
+          setTimeout(attempt, COMMIT_SETTLE_MS);
+          return;
+        }
         say("commit " + sizeMb + " MB could not even be reserved: " + String(e).slice(0, 70));
         done();
         return;
@@ -788,13 +808,16 @@
     setTimeout(function() {
       cumulativeStep(function() {
         setPhase("committing");
+        // Not BREATHE_MS: the cumulative step may have just released well over
+        // a gigabyte, and the commit staircase measures nothing useful until
+        // the engine has actually given it back.
         setTimeout(function() {
           commitStep(function() {
             say("stress done");
             _running = false;
             setPhase("idle");
           });
-        }, BREATHE_MS);
+        }, COMMIT_SETTLE_MS);
       });
     }, 0);
     return true;
