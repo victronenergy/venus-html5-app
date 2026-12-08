@@ -250,3 +250,192 @@ By adding `debug=true` to the query params you can enable some convenience featu
 - A debug log element, which redirects all console messages to a visible element in the ui
 
 To enable this this debugging mode on a MFD device, uncommend the debug code in `index.html`, override the `debug=true` check, and deploy to the device.
+
+### 6.1 Memory probe
+
+How much memory an MFD browser will actually hand to WebAssembly decides whether
+gui-v2 can run on it, and if so how large `INITIAL_MEMORY` may be. gui-v2 carries
+the same probe in its own shell, but that only answers the question on an MFD
+where gui-v2 loads at all — which excludes most of them. The probe needs nothing
+from Qt or from the 40MB module, only `WebAssembly.Memory`, `ArrayBuffer` and
+`setTimeout`, so it lives here instead and reaches every device.
+
+It sits in `public/index.html` next to the diagnostic console, as plain ES5 for
+the same reason: an MFD browser that cannot parse the script loses the console
+with it. The Furuno results below show that is not hypothetical — that engine
+has neither `async`/`await` nor optional chaining.
+
+**Running it.** Victron logo → Diagnostics → *Show Diagnostic Console* →
+**Clear**, then drag *Resize* until about 14 lines fit, because the report is 12
+lines and the console only keeps 100 entries. Then:
+
+- **Measure** — about 20s. Every step but the last allocates and releases one
+  block at a time. The last one, `cumulative 16MB blocks`, holds them, and that
+  is what killed the Garmin: see the results below before running this on a
+  device you cannot afford to restart.
+- **Commit test** — enabled only after a Measure, and armed by tapping twice.
+  It *writes* to what it allocates, one byte per 4096 (the OS page, not the 64KB
+  wasm page), walking up in 32MB steps. This is the only way to tell real memory
+  from reserved address space, and it can take the plotter down — which is itself
+  a result, so each step is logged before it is attempted.
+
+`?memprobe=1` runs the measurement automatically 3s after load. That exists for a
+device where the bundle has stopped parsing; nothing runs on a bare load.
+
+**Reading it.** The four allocation shapes are not equivalent on a 32-bit engine.
+gui-v2 declares a 4GB maximum (Qt's `QT_WASM_MAXIMUM_MEMORY` default), and if
+that shape allocated less than the others, the declared maximum would be a
+problem in its own right. It does not — see the Raymarine figures. `cumulative
+16MB blocks` is the total reached by many allocations rather than one, so
+comparing it against the single-allocation ceiling says whether the device is
+short of memory or short of *contiguous* address space.
+
+#### Measured results
+
+Collected 2026-12-08, app 3.8.2, over HTTP from each device's own GX.
+
+| MFD | Engine | wasm | Largest `WebAssembly.Memory` | Largest `ArrayBuffer` | Cumulative | Grown from 50MB | JS heap limit |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Raymarine AXIOM 12 | Chrome 106 (Android 6.0.1, rk3288) | yes | **299.9 MB** | 297.9 MB | 864.0 MB | 258.3 MB | 527.4 MB |
+| Furuno TZT12F | Chrome 53 / Crosswalk 23 (Android 4.4.3) | **no** | n/a | **584.0 MB** | 592.0 MB | n/a | 560.8 MB |
+| Simrad NSS12 evo3 | Chrome 69 (QtWebEngine 5.12.9, armv7l) | yes | **1024.0 MB** (engine cap) | 513.8 MB | not captured | 446.4 MB | reports 0 |
+| Garmin GPSMAP A12 | WPE, AppleWebKit/601, Version/8.0 | **no** | n/a | **560.0 MB** | killed the browser | n/a | absent |
+
+All figures are reserved, not committed; see the caveats below.
+
+Five things to take from this:
+
+1. **The declared maximum costs nothing.** On both engines that have wasm, all
+   three `WebAssembly.Memory` shapes — no maximum, maximum 4GB, maximum =
+   initial — returned the same figure to the last page. Lowering
+   `QT_WASM_MAXIMUM_MEMORY` is not a fix.
+2. **Running inside this app does not lower the ceiling.** The Raymarine
+   reported 299.9 MB here and 299.9 MB from gui-v2's own shell on an otherwise
+   empty page, and 258.3 MB grown in both. The Simrad had been sitting on the
+   same page for 15 hours and still reached its cap. So the numbers from the
+   MFDs that cannot run gui-v2 can be read directly, with no correction.
+3. **Each device is limited by something different.**
+   - The **Raymarine** reaches 864 MB cumulatively but only 299.9 MB in one
+     block, so it is short of *contiguous address space*, not memory — and a
+     wasm heap has to be one block. This is the device gui-v2 actually runs on,
+     and it is why `INITIAL_MEMORY` had to come down to 128 MB.
+   - The **Furuno** reaches 592 MB cumulatively against 584 MB in one block, so
+     it is simply out of memory at around 590 MB.
+   - The **Simrad** returns exactly 1024.0 MB / 16384 pages for every wasm
+     shape. That is too round to be a device limit: it is V8's own historical
+     1 GB cap on wasm memory, which Chromium 69 still had. Its real allocator
+     limit shows up in the `ArrayBuffer` figure, 513.8 MB — *lower* than what
+     the same engine will hand to wasm.
+   - The **Garmin** got 560.0 MB in one block and then died, see below.
+4. **Memory is not what blocks gui-v2 on the Simrad.** `WASM Memory (50MB)` is
+   absent from its missing-feature list, i.e. that check passes. It is refused
+   for missing i64 and bulk memory, and would have had memory to spare. The
+   Raymarine is therefore the only one of the four where memory is the binding
+   constraint — and it is the only one where gui-v2 runs.
+5. **The Garmin does not fail an allocation, it dies.** Its run produced every
+   line up to `plain ArrayBuffer 560.0 MB` and then the browser went down during
+   the `cumulative 16MB blocks` step, which is the only step that holds its
+   allocations instead of releasing them. The other three engines raise a
+   catchable `RangeError: Array buffer allocation failed` at their limit;
+   WebKit 601 is killed instead. Treat any step that accumulates as destructive
+   on that device.
+
+#### Raw output
+
+Raymarine AXIOM 12, LightHouse, `Chrome/106.0.5249.225`, webgl2 Mali-T760:
+
+```
+[MemProbe] start; UA Mozilla/5.0 (Linux; Android 6.0.1; rk3288 Build/MXC89K; wv) AppleWebKit/537.36 (KHTML, lik
+[MemProbe] page 3.8.2 Marine2 12/8/2026.1028 uptime 28s url /app/
+[MemProbe] env wasm=yes memory=yes grow=yes deviceMemory=- cores=4
+[MemProbe] env viewport 1280x800 screen 1280x800 dpr 1 jsHeap 68.9/527.4 MB
+[MemProbe] notes gui-v2 supported yes; missing nothing; webgl webgl2
+[MemProbe] no declared maximum    299.9 MB (4799 pages)
+[MemProbe] maximum 4GB (gui-v2)   299.9 MB (4799 pages)
+[MemProbe] maximum = initial      299.9 MB (4799 pages)
+[MemProbe] plain ArrayBuffer      297.9 MB (4767 pages)  (reserve only)
+[MemProbe] grown from 50MB        258.3 MB (4133 pages) RangeError: WebAssembly.Memory.grow(): Unable to grow instance memory
+[MemProbe] cumulative 16MB blocks 54 blocks = 864.0 MB (reserve only) RangeError: Array buffer allocation failed
+[MemProbe] done; 104 attempts, sink 12124.0 MB (JS heap 68.9/527.4 MB)
+```
+
+Furuno TZT12F, `Chrome/53.0.2785.143 Crosswalk/23.53.589.4 ... BillFish`, webgl
+Vivante GC2000:
+
+```
+[MemProbe] start; UA Mozilla/5.0 (Linux; Android 4.4.3; NAVNET-CCIMX6SBC-MX6DQ Build/dak-4.4.3) AppleWebKit/537
+[MemProbe] page 3.8.2 Marine2 12/8/2026.1028 uptime 79s url /app/
+[MemProbe] env wasm=no memory=no grow=no deviceMemory=- cores=4
+[MemProbe] env viewport 1280x800 screen 1280x800 dpr 1 jsHeap 48.1/560.8 MB
+[MemProbe] notes gui-v2 supported no; missing WASM BigInt (i64), WASM Bulk Memory, WASM Sign Extensions, WASM Memory (50MB), async/await, BigInt, bigint literal, nullish coalescing, nullish coalescing assignment, logical OR assignment, logical AND assignment, optional chaining, FinalizationRegistry; webgl webgl
+[MemProbe] no declared maximum    n/a (no WebAssembly)
+[MemProbe] maximum 4GB (gui-v2)   n/a (no WebAssembly)
+[MemProbe] maximum = initial      n/a (no WebAssembly)
+[MemProbe] plain ArrayBuffer      584.0 MB (9344 pages)  (reserve only)
+[MemProbe] grown from 50MB        n/a (no WebAssembly)
+[MemProbe] cumulative 16MB blocks 37 blocks = 592.0 MB (reserve only) RangeError: Array buffer allocation failed
+[MemProbe] done; 28 attempts, sink 2775.9 MB (JS heap 48.1/560.8 MB)
+```
+
+The Furuno has no `WebAssembly` object at all, so the three memory shapes cannot
+be measured there and the plain `ArrayBuffer` is the only number available. Its
+missing-feature list is also the argument for keeping this probe in ES5: a
+script using `async`/`await` or optional chaining would be a parse error on that
+engine, and would take the diagnostic console down with it.
+
+Simrad NSS12 evo3, NOS, `QtWebEngine/5.12.9 Chrome/69.0.3497.128`, webgl Vivante
+GC2000. Launched by the MFD with its own query parameters, and the page had been
+open for 15 hours:
+
+```
+[MemProbe] start; UA Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36 (KHTML, like Gecko) QtWebEngine/5.12.9
+[MemProbe] page 3.8.2 Marine2 12/8/2026.1028 uptime 53849s url /app/?mfd_name=NSS12%20evo3&mfd_model_detail=NSS12%20evo3&lang=en&mode=day&brand=Simrad
+[MemProbe] env wasm=yes memory=yes grow=yes deviceMemory=- cores=2
+[MemProbe] env viewport 1280x780 screen 1280x800 dpr 1 jsHeap 0.0/0.0 MB
+[MemProbe] notes gui-v2 supported no; missing WASM BigInt (i64), WASM Bulk Memory, nullish coalescing, nullish coalescing assignment, logical OR assignment, logical AND assignment, optional chaining, FinalizationRegistry; webgl webgl
+[MemProbe] no declared maximum    1024.0 MB (16384 pages)
+[MemProbe] maximum 4GB (gui-v2)   1024.0 MB (16384 pages)
+[MemProbe] maximum = initial      1024.0 MB (16384 pages)
+[MemProbe] plain ArrayBuffer      513.8 MB (8221 pages)  (reserve only)
+[MemProbe] grown from 50MB        446.4 MB (7143 pages) RangeError: WebAssembly.Memory.grow(): Unable to grow instance memory.
+```
+
+The `cumulative` and `done` lines were not captured for this device.
+`performance.memory` exists on QtWebEngine 5.12.9 but reports zeros, so the
+`jsHeap 0.0/0.0 MB` above carries no information.
+
+Garmin GPSMAP A12, WPE, `AppleWebKit/601.1 Version/8.0`, webgl PowerVR SGX 544MP.
+**This run did not finish — the browser was killed during the cumulative step:**
+
+```
+[MemProbe] start; UA Mozilla/5.0 (Linux; x86_64 GNU/Linux) AppleWebKit/601.1 (KHTML, like Gecko) Version/8.0 Sa
+[MemProbe] page 3.8.2 Marine2 12/8/2026.1028 uptime 35s url /app/
+[MemProbe] env wasm=no memory=no grow=no deviceMemory=- cores=2
+[MemProbe] env viewport 1280x723 screen 1024x640 dpr 1 jsHeap -
+[MemProbe] notes gui-v2 supported no; missing WASM BigInt (i64), WASM Bulk Memory, WASM Sign Extensions, WASM Memory (50MB), BigInt, bigint literal, nullish coalescing, nullish coalescing assignment, logical OR assignment, logical AND assignment, optional chaining, FinalizationRegistry; webgl webgl
+[MemProbe] no declared maximum    n/a (no WebAssembly)
+[MemProbe] maximum 4GB (gui-v2)   n/a (no WebAssembly)
+[MemProbe] maximum = initial      n/a (no WebAssembly)
+[MemProbe] plain ArrayBuffer      560.0 MB (8960 pages)  (reserve only)
+[MemProbe] grown from 50MB        n/a (no WebAssembly)
+```
+
+This is the one device where the ES5 constraint is also visible in the engine
+itself: `AppleWebKit/601` is the Safari 8/9 generation, with no `WebAssembly`,
+no `BigInt` and no optional chaining. It is also the only engine here with no
+`performance.memory` at all, hence `jsHeap -`.
+
+#### Caveats
+
+- **Reserved, not committed.** On 32-bit Linux both `ArrayBuffer` and
+  `WebAssembly.Memory` get an anonymous mapping that the kernel faults in
+  lazily, so a successful allocation is contiguous address space and need not be
+  backed by RAM. Only the commit test settles that.
+- **`deviceMemory` is always `-` here.** `navigator.deviceMemory` needs a secure
+  context and the app is served over plain HTTP, so its absence says nothing
+  about the device.
+- **The page is not clean.** `useBrowserFeatures` has already allocated 50MB for
+  its own gui-v2 check and holds a WebGL context that is only released where
+  `WEBGL_lose_context` exists, and React, MobX and the MQTT connection are all
+  live. Comparison with the Raymarine's clean-page figures suggests this costs
+  nothing measurable, but it is worth re-checking if a device ever disagrees.
