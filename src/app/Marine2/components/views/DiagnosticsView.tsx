@@ -15,7 +15,7 @@ const DiagnosticsView = () => {
   const mqtt = useMqtt()
   const windowSize = useWindowSize()
   const browserFeatures = useBrowserFeatures()
-  const [commitArmed, setCommitArmed] = useState(false)
+  const [stressArmed, setStressArmed] = useState(false)
   // Re-render to sync button label when diagConsole visibility changes (including [Close])
   const [, forceUpdate] = useState(0)
   useEffect(() => {
@@ -45,17 +45,18 @@ const DiagnosticsView = () => {
     })
   }
 
-  // The commit test writes to everything it allocates, so it can take the
-  // device down; that is sometimes the answer, but it must not be one tap
-  // away. Not window.confirm() either, which renders unpredictably in the
-  // QtWebEngine and WPE shells these MFDs run -- a label swap cannot fail.
-  const armCommitTest = () => {
-    if (!commitArmed) {
-      setCommitArmed(true)
-      setTimeout(() => setCommitArmed(false), 5000)
+  // The stress test accumulates allocations and then writes to them, so it can
+  // take the device down -- it has rebooted a Garmin GPSMAP A12 outright. That
+  // is sometimes the answer, but it must not be one tap away. Not
+  // window.confirm() either, which renders unpredictably in the QtWebEngine and
+  // WPE shells these MFDs run -- a label swap cannot fail.
+  const armStressTest = () => {
+    if (!stressArmed) {
+      setStressArmed(true)
+      setTimeout(() => setStressArmed(false), 5000)
       return
     }
-    setCommitArmed(false)
+    setStressArmed(false)
     window.memProbe?.runCommitted()
   }
 
@@ -94,14 +95,14 @@ const DiagnosticsView = () => {
                   : translate("diagnostics.device.runMemProbe")}
               </Button>
               <Button
-                onClick={armCommitTest}
+                onClick={armStressTest}
                 size="md"
                 variant="transparent"
                 disabled={!window.memProbe?.hasResult() || window.memProbe?.isRunning()}
               >
-                {commitArmed
-                  ? translate("diagnostics.device.commitMemProbeArm")
-                  : translate("diagnostics.device.commitMemProbe")}
+                {stressArmed
+                  ? translate("diagnostics.device.stressMemProbeArm")
+                  : translate("diagnostics.device.stressMemProbe")}
               </Button>
             </div>
           ),

@@ -588,6 +588,13 @@
   // growth-shaped number the two engines without WebAssembly can produce,
   // since an ArrayBuffer cannot grow. Nothing is released until the end, so
   // these need a turn between them but not the full breathe.
+  //
+  // Destructive, and not part of run(): this is the only step that holds its
+  // allocations rather than releasing each one, and on 2026-12-08 it rebooted
+  // a Garmin GPSMAP A12 outright -- the whole plotter, not just the browser.
+  // The other three bench MFDs raise a catchable RangeError at their limit.
+  // So it lives behind the armed button with the commit staircase, and
+  // Measure stays allocate-and-release only.
   function cumulativeStep(done) {
     var blocks = [];
     var total = 0;
@@ -739,10 +746,7 @@
     function nextShape() {
       if (idx >= list.length) {
         setPhase("growing");
-        growStep(function() {
-          setPhase("cumulative");
-          setTimeout(function() { cumulativeStep(finishRun); }, BREATHE_MS);
-        });
+        growStep(finishRun);
         return;
       }
       var shape = list[idx];
@@ -766,21 +770,31 @@
     return true;
   }
 
+  // Both destructive steps, in increasing order of what they ask of the
+  // device: accumulate reservations until they are refused, then commit a
+  // growing block for real. Either can take the device down, which is why this
+  // is armed separately and never runs as part of a measurement.
   function runCommitted(opts) {
     if (_running) return false;
     if (!_hasResult) {
-      say("commit refused: measure first, so the safe numbers are on screen");
+      say("stress refused: measure first, so the safe numbers are on screen");
       return false;
     }
     opts = opts || {};
     _running = true;
     if (window.diagConsole) window.diagConsole.show();
-    setPhase("committing");
+    setPhase("stressing");
+    say("stress start; this can take the device down, and has rebooted a Garmin");
     setTimeout(function() {
-      commitStep(function() {
-        say("commit done");
-        _running = false;
-        setPhase("idle");
+      cumulativeStep(function() {
+        setPhase("committing");
+        setTimeout(function() {
+          commitStep(function() {
+            say("stress done");
+            _running = false;
+            setPhase("idle");
+          });
+        }, BREATHE_MS);
       });
     }, 0);
     return true;

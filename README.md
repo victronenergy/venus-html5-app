@@ -269,15 +269,15 @@ has neither `async`/`await` nor optional chaining.
 **Clear**, then drag *Resize* until about 14 lines fit, because the report is 12
 lines and the console only keeps 100 entries. Then:
 
-- **Measure** — about 20s. Every step but the last allocates and releases one
-  block at a time. The last one, `cumulative 16MB blocks`, holds them, and that
-  is what killed the Garmin: see the results below before running this on a
-  device you cannot afford to restart.
-- **Commit test** — enabled only after a Measure, and armed by tapping twice.
-  It *writes* to what it allocates, one byte per 4096 (the OS page, not the 64KB
-  wasm page), walking up in 32MB steps. This is the only way to tell real memory
-  from reserved address space, and it can take the plotter down — which is itself
-  a result, so each step is logged before it is attempted.
+- **Measure** — about 20s, 11 lines. Allocates and releases one block at a time
+  and holds nothing, so it is safe to run on a customer's device.
+- **Stress test** — enabled only after a Measure, and armed by tapping twice.
+  Two steps: `cumulative 16MB blocks` accumulates reservations without releasing
+  them, then the commit staircase *writes* to a growing block, one byte per 4096
+  (the OS page, not the 64KB wasm page), in 32MB steps. Together these are the
+  only way to tell real memory from reserved address space. **This can take the
+  device down — on the Garmin it rebooted the whole plotter**, so every step is
+  logged before it is attempted and nothing here runs without arming.
 
 `?memprobe=1` runs the measurement automatically 3s after load. That exists for a
 device where the bundle has stopped parsing; nothing runs on a bare load.
@@ -299,7 +299,7 @@ Collected 2026-12-08, app 3.8.2, over HTTP from each device's own GX.
 | Raymarine AXIOM 12 | Chrome 106 (Android 6.0.1, rk3288) | yes | **299.9 MB** | 297.9 MB | 864.0 MB | 258.3 MB | 527.4 MB |
 | Furuno TZT12F | Chrome 53 / Crosswalk 23 (Android 4.4.3) | **no** | n/a | **584.0 MB** | 592.0 MB | n/a | 560.8 MB |
 | Simrad NSS12 evo3 | Chrome 69 (QtWebEngine 5.12.9, armv7l) | yes | **1024.0 MB** (engine cap) | 513.8 MB | not captured | 446.4 MB | reports 0 |
-| Garmin GPSMAP A12 | WPE, AppleWebKit/601, Version/8.0 | **no** | n/a | **560.0 MB** | killed the browser | n/a | absent |
+| Garmin GPSMAP A12 | WPE, AppleWebKit/601, Version/8.0 | **no** | n/a | **560.0 MB** | rebooted the plotter | n/a | absent |
 
 All figures are reserved, not committed; see the caveats below.
 
@@ -332,13 +332,20 @@ Five things to take from this:
    for missing i64 and bulk memory, and would have had memory to spare. The
    Raymarine is therefore the only one of the four where memory is the binding
    constraint — and it is the only one where gui-v2 runs.
-5. **The Garmin does not fail an allocation, it dies.** Its run produced every
-   line up to `plain ArrayBuffer 560.0 MB` and then the browser went down during
-   the `cumulative 16MB blocks` step, which is the only step that holds its
-   allocations instead of releasing them. The other three engines raise a
-   catchable `RangeError: Array buffer allocation failed` at their limit;
-   WebKit 601 is killed instead. Treat any step that accumulates as destructive
-   on that device.
+5. **The Garmin does not fail an allocation — the plotter reboots.** Its run
+   produced every line up to `plain ArrayBuffer 560.0 MB`, and then the entire
+   device restarted during the `cumulative 16MB blocks` step: not a renderer
+   crash, not the browser closing, a full reboot. The other three engines raise
+   a catchable `RangeError: Array buffer allocation failed` at their limit.
+
+   This is worth treating as more than a probe result. The allocations involved
+   are ordinary `new ArrayBuffer(16 * 1024 * 1024)` calls from a page the MFD
+   loaded over HTTP from the GX on the boat's own network — no exotic API, no
+   WebAssembly on this device at all. Any page the plotter can be pointed at can
+   therefore restart a navigation display. It should be reported to Garmin, and
+   it is the reason the accumulating step was moved out of **Measure** and
+   behind the armed **Stress test**: a diagnostic that reboots the helm must not
+   be one tap away.
 
 #### Raw output
 
@@ -405,7 +412,8 @@ The `cumulative` and `done` lines were not captured for this device.
 `jsHeap 0.0/0.0 MB` above carries no information.
 
 Garmin GPSMAP A12, WPE, `AppleWebKit/601.1 Version/8.0`, webgl PowerVR SGX 544MP.
-**This run did not finish — the browser was killed during the cumulative step:**
+**This run did not finish — the plotter rebooted during the cumulative step.**
+These lines are everything that reached the screen first:
 
 ```
 [MemProbe] start; UA Mozilla/5.0 (Linux; x86_64 GNU/Linux) AppleWebKit/601.1 (KHTML, like Gecko) Version/8.0 Sa
