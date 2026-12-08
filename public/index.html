@@ -803,16 +803,22 @@
     opts = opts || {};
     _running = true;
     if (window.diagConsole) window.diagConsole.show();
-    setPhase("stressing");
+    setPhase("committing");
     say("stress start; this can take the device down, and has rebooted a Garmin");
+    // Commit first, cumulative second. These two poison each other -- whichever
+    // runs first leaves memory the engine has to reclaim before the other can
+    // measure anything -- so the order is decided by how much each leaves
+    // behind and how much precision each needs. The staircase releases every
+    // block before taking the next, so it ends holding nothing; the cumulative
+    // step ends holding everything it got, which on the Simrad was 1856MB that
+    // QtWebEngine 5.12.9 had still not given back twelve seconds later. It also
+    // wants the cleaner page: it is the one that produces a real committed
+    // figure, where cumulative is a coarse ceiling that reads low gracefully.
     setTimeout(function() {
-      cumulativeStep(function() {
-        setPhase("committing");
-        // Not BREATHE_MS: the cumulative step may have just released well over
-        // a gigabyte, and the commit staircase measures nothing useful until
-        // the engine has actually given it back.
+      commitStep(function() {
+        setPhase("cumulative");
         setTimeout(function() {
-          commitStep(function() {
+          cumulativeStep(function() {
             say("stress done");
             _running = false;
             setPhase("idle");
