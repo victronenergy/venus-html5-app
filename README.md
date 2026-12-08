@@ -294,31 +294,41 @@ short of memory or short of *contiguous* address space.
 
 Collected 2026-12-08, app 3.8.2, over HTTP from each device's own GX.
 
-| MFD | Engine | wasm | Largest `WebAssembly.Memory` | Largest `ArrayBuffer` | Cumulative | Grown from 50MB | JS heap limit |
+| MFD | Engine | wasm | Largest `WebAssembly.Memory` | Largest `ArrayBuffer` | Cumulative | Grown from 50MB | Committed |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Raymarine AXIOM 12 | Chrome 106 (Android 6.0.1, rk3288) | yes | **299.9 MB** | 297.9 MB | 864.0 MB | 258.3 MB | 527.4 MB |
-| Furuno TZT12F | Chrome 53 / Crosswalk 23 (Android 4.4.3) | **no** | n/a | **584.0 MB** | 592.0 MB | n/a | 560.8 MB |
-| Simrad NSS12 evo3 | Chrome 69 (QtWebEngine 5.12.9, armv7l) | yes | **1024.0 MB** (engine cap) | 513.8 MB | not captured | 446.4 MB | reports 0 |
-| Garmin GPSMAP A12 | WPE, AppleWebKit/601, Version/8.0 | **no** | n/a | **560.0 MB** | rebooted the plotter | n/a | absent |
+| Raymarine AXIOM 12 | Chrome 106 (Android 6.0.1, rk3288) | yes | **299.9 MB** | 297.9 MB | 864.0 MB | 258.3 MB | **288 MB, no failure** |
+| Furuno TZT12F | Chrome 53 / Crosswalk 23 (Android 4.4.3) | **no** | n/a | **584.0 MB** | 592.0 MB | n/a | not run |
+| Simrad NSS12 evo3 | Chrome 69 (QtWebEngine 5.12.9, armv7l) | yes | **1024.0 MB** (engine cap) | 513.8 MB | not captured | 446.4 MB | not run |
+| Garmin GPSMAP A12 | WPE, AppleWebKit/601, Version/8.0 | **no** | n/a | **560.0 MB** | rebooted the plotter | n/a | not run |
 
-All figures are reserved, not committed; see the caveats below.
+Except where the last column says otherwise, these figures are reserved rather
+than committed; see the caveats below.
 
-Five things to take from this:
+Six things to take from this:
 
 1. **The declared maximum costs nothing.** On both engines that have wasm, all
    three `WebAssembly.Memory` shapes — no maximum, maximum 4GB, maximum =
    initial — returned the same figure to the last page. Lowering
    `QT_WASM_MAXIMUM_MEMORY` is not a fix.
-2. **Running inside this app does not lower the ceiling.** The Raymarine
+2. **On the Raymarine, reserved memory is real memory.** Its stress test wrote
+   to every 4096th byte of a block growing to 288 MB and never failed — it ran
+   out of ceiling to test against, not out of memory. Each step's checksum
+   equalled its page count, so every byte read back as written, and the per-step
+   time rose smoothly from 117ms to 487ms with no jump that would indicate
+   thrashing. So the 299.9 MB figure is memory the device actually has, and the
+   lazy-mapping caveat below does not apply to this device.
+3. **Running inside this app does not lower the ceiling.** The Raymarine
    reported 299.9 MB here and 299.9 MB from gui-v2's own shell on an otherwise
    empty page, and 258.3 MB grown in both. The Simrad had been sitting on the
    same page for 15 hours and still reached its cap. So the numbers from the
    MFDs that cannot run gui-v2 can be read directly, with no correction.
-3. **Each device is limited by something different.**
+4. **Each device is limited by something different.**
    - The **Raymarine** reaches 864 MB cumulatively but only 299.9 MB in one
      block, so it is short of *contiguous address space*, not memory — and a
      wasm heap has to be one block. This is the device gui-v2 actually runs on,
-     and it is why `INITIAL_MEMORY` had to come down to 128 MB.
+     and it is why `INITIAL_MEMORY` had to come down to 128 MB. (The 864 MB is
+     reserve-only; the stress test committed up to 288 MB, which is as far as
+     its ceiling allowed it to go.)
    - The **Furuno** reaches 592 MB cumulatively against 584 MB in one block, so
      it is simply out of memory at around 590 MB.
    - The **Simrad** returns exactly 1024.0 MB / 16384 pages for every wasm
@@ -326,13 +336,14 @@ Five things to take from this:
      1 GB cap on wasm memory, which Chromium 69 still had. Its real allocator
      limit shows up in the `ArrayBuffer` figure, 513.8 MB — *lower* than what
      the same engine will hand to wasm.
-   - The **Garmin** got 560.0 MB in one block and then died, see below.
-4. **Memory is not what blocks gui-v2 on the Simrad.** `WASM Memory (50MB)` is
+   - The **Garmin** got 560.0 MB in one block and then rebooted the plotter
+     rather than reporting a cumulative figure at all, see below.
+5. **Memory is not what blocks gui-v2 on the Simrad.** `WASM Memory (50MB)` is
    absent from its missing-feature list, i.e. that check passes. It is refused
    for missing i64 and bulk memory, and would have had memory to spare. The
    Raymarine is therefore the only one of the four where memory is the binding
    constraint — and it is the only one where gui-v2 runs.
-5. **The Garmin does not fail an allocation — the plotter reboots.** Its run
+6. **The Garmin does not fail an allocation — the plotter reboots.** Its run
    produced every line up to `plain ArrayBuffer 560.0 MB`, and then the entire
    device restarted during the `cumulative 16MB blocks` step: not a renderer
    crash, not the browser closing, a full reboot. The other three engines raise
@@ -353,7 +364,7 @@ Raymarine AXIOM 12, LightHouse, `Chrome/106.0.5249.225`, webgl2 Mali-T760:
 
 ```
 [MemProbe] start; UA Mozilla/5.0 (Linux; Android 6.0.1; rk3288 Build/MXC89K; wv) AppleWebKit/537.36 (KHTML, lik
-[MemProbe] page 3.8.2 Marine2 12/8/2026.1028 uptime 28s url /app/
+[MemProbe] page 3.8.2 Marine2 12/8/2026.1118 uptime 95s url /app/
 [MemProbe] env wasm=yes memory=yes grow=yes deviceMemory=- cores=4
 [MemProbe] env viewport 1280x800 screen 1280x800 dpr 1 jsHeap 68.9/527.4 MB
 [MemProbe] notes gui-v2 supported yes; missing nothing; webgl webgl2
@@ -362,9 +373,38 @@ Raymarine AXIOM 12, LightHouse, `Chrome/106.0.5249.225`, webgl2 Mali-T760:
 [MemProbe] maximum = initial      299.9 MB (4799 pages)
 [MemProbe] plain ArrayBuffer      297.9 MB (4767 pages)  (reserve only)
 [MemProbe] grown from 50MB        258.3 MB (4133 pages) RangeError: WebAssembly.Memory.grow(): Unable to grow instance memory
-[MemProbe] cumulative 16MB blocks 54 blocks = 864.0 MB (reserve only) RangeError: Array buffer allocation failed
-[MemProbe] done; 104 attempts, sink 12124.0 MB (JS heap 68.9/527.4 MB)
+[MemProbe] done; 104 attempts, sink 11260.0 MB (JS heap 68.9/527.4 MB)
 ```
+
+An earlier run of the same device, before the accumulating step was moved out of
+**Measure**, produced identical figures plus
+`cumulative 16MB blocks 54 blocks = 864.0 MB (reserve only) RangeError: Array
+buffer allocation failed`, and a `sink` of 12124.0 MB — exactly 864.0 MB more
+than the run above, which is the whole of the step that moved.
+
+Its stress test, run straight afterwards:
+
+```
+[MemProbe] stress start; this can take the device down, and has rebooted a Garmin
+[MemProbe] commit cap 297 MB, step 32 MB, one byte every 4096 B (JS heap 68.9/527.4 MB)
+[MemProbe] commit attempting 32 MB ...
+[MemProbe] commit 32 MB ok (8192 pages, 117 ms, cksum 8192) (JS heap 68.9/527.4 MB)
+[MemProbe] commit 64 MB ok (16384 pages, 203 ms, cksum 16384) (JS heap 68.9/527.4 MB)
+[MemProbe] commit 96 MB ok (24576 pages, 251 ms, cksum 24576) (JS heap 68.9/527.4 MB)
+[MemProbe] commit 128 MB ok (32768 pages, 261 ms, cksum 32768) (JS heap 68.9/527.4 MB)
+[MemProbe] commit 160 MB ok (40960 pages, 341 ms, cksum 40960) (JS heap 68.9/527.4 MB)
+[MemProbe] commit 192 MB ok (49152 pages, 480 ms, cksum 49152) (JS heap 68.9/527.4 MB)
+[MemProbe] commit 224 MB ok (57344 pages, 527 ms, cksum 57344) (JS heap 68.9/527.4 MB)
+[MemProbe] commit 256 MB ok (65536 pages, 453 ms, cksum 65536) (JS heap 68.9/527.4 MB)
+[MemProbe] commit 288 MB ok (73728 pages, 487 ms, cksum 73728) (JS heap 68.9/527.4 MB)
+[MemProbe] commit reached the cap at 297 MB without failing
+[MemProbe] stress done
+```
+
+(`commit attempting ...` lines omitted above except the first; there is one
+before every result.) Note that the JS heap never moves: committed `ArrayBuffer`
+pages are not counted there, which is why `performance.memory` is useless for
+watching this.
 
 Furuno TZT12F, `Chrome/53.0.2785.143 Crosswalk/23.53.589.4 ... BillFish`, webgl
 Vivante GC2000:
@@ -438,7 +478,10 @@ no `BigInt` and no optional chaining. It is also the only engine here with no
 - **Reserved, not committed.** On 32-bit Linux both `ArrayBuffer` and
   `WebAssembly.Memory` get an anonymous mapping that the kernel faults in
   lazily, so a successful allocation is contiguous address space and need not be
-  backed by RAM. Only the commit test settles that.
+  backed by RAM. Only the stress test settles that, and so far only on the
+  Raymarine, where it turned out the two are the same. Do not assume that
+  carries over: the Furuno and Simrad figures are over 500 MB on devices with
+  much less RAM than that, so they are the ones most likely to be overstated.
 - **`deviceMemory` is always `-` here.** `navigator.deviceMemory` needs a secure
   context and the app is served over plain HTTP, so its absence says nothing
   about the device.
