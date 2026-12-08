@@ -357,6 +357,457 @@
 })();
 </script>
 
+<script>
+(function() {
+  // Memory probe: how much memory will this device's browser actually hand to
+  // WebAssembly?
+  //
+  // gui-v2 carries the same probe in its own shell (gui-v2 wasm/index.html,
+  // probeWasmMemoryCeiling), but that only answers the question on an MFD where
+  // gui-v2 loads at all. The browsers that refuse it are the ones we know least
+  // about: a Furuno on Chromium 53 and a Garmin on WebKit 601 have no
+  // WebAssembly at all, and a Simrad on Chromium 69 has it without i64, bulk
+  // memory or sign extensions. This app loads on all of them, and the probe
+  // needs nothing from Qt or from the 40MB module -- only WebAssembly.Memory,
+  // ArrayBuffer and setTimeout -- so running it from here reaches every device.
+  //
+  // Deliberately here rather than in the bundle, for the same two reasons the
+  // diagnostic console above is: it still runs if the bundle stops parsing on
+  // an old engine, which is exactly when this is most worth having; and the
+  // instrument stays out of the measurement, since a bundled module would be
+  // allocating from inside regenerator state machines and a core-js Promise
+  // shim while React and MQTT run alongside it.
+  //
+  // Line format, labels and timing match the gui-v2 probe so the two sets of
+  // numbers can be read side by side. Triggered from the Diagnostics page --
+  // an MFD has no address bar, so a button on a page it already shows is the
+  // only switch an operator can reach.
+
+  var PAGE = 65536;                 // wasm page
+  var MAX_PAGES = 65536;            // 4GB, the ceiling gui-v2 declares
+  var BREATHE_MS = 60;
+  var BLOCK_MB = 16;
+  var MAX_BLOCKS = 128;
+  var COMMIT_STEP_MB = 32;
+  var COMMIT_CAP_MB = 768;
+  var COMMIT_CHUNK = 2048;          // strides per event-loop turn
+  var COMMIT_PAUSE_MS = 1000;
+  var TOUCH_STRIDE = 4096;          // the OS page, not the 64KB wasm page
+
+  var _hasWasm = typeof WebAssembly !== "undefined";
+  var _hasMemory = _hasWasm && typeof WebAssembly.Memory === "function";
+  var _hasGrow = _hasMemory && !!WebAssembly.Memory.prototype
+    && typeof WebAssembly.Memory.prototype.grow === "function";
+
+  var _loadedAt = Date.now();
+  var _running = false;
+  var _phase = "idle";
+  var _hasResult = false;
+  var _listener = null;
+  var _verbose = false;
+  var _held = null;
+  var _attempts = 0;
+  var _sink = 0;                    // see tryOnce()
+  var _reservePages = 0;            // feeds the commit phase
+
+  function say(s) { console.log("[MemProbe] " + s); }
+  function mb(pages) { return (pages * PAGE / 1048576).toFixed(1); }
+  function mbBytes(bytes) { return (bytes / 1048576).toFixed(1); }
+  function nowMs() {
+    return (window.performance && performance.now) ? performance.now() : Date.now();
+  }
+
+  // Chromium-only, and absence is itself data: expect it on the Raymarine,
+  // Furuno and Simrad and not on the Garmin.
+  function jsHeapPair() {
+    var m = window.performance && performance.memory;
+    if (!m) return "";
+    return mbBytes(m.usedJSHeapSize) + "/" + mbBytes(m.jsHeapSizeLimit) + " MB";
+  }
+
+  function jsHeap() {
+    var pair = jsHeapPair();
+    return pair ? " (JS heap " + pair + ")" : "";
+  }
+
+  function setPhase(p) {
+    _phase = p;
+    if (typeof _listener === "function") _listener();
+  }
+
+  // One attempt, released again before returning. Without the release and the
+  // breathe that follows it, a still-mapped block from the previous attempt
+  // reports a false ceiling.
+  //
+  // The allocation has to stay observable or the minifier is entitled to
+  // delete it: terser runs over this inline script (minifyJS in the webpack
+  // HTML plugin), and a buffer that is assigned and never read is textbook
+  // dead code. Every attempt adds its real byteLength to _sink, and _sink
+  // reaches the final log line, so the allocations cannot be optimised away.
+  function tryOnce(make, pages) {
+    try {
+      _held = make(pages);
+      _sink += _held.byteLength || (_held.buffer && _held.buffer.byteLength) || 0;
+      return true;
+    } catch (e) {
+      return false;
+    } finally {
+      _held = null;
+      _attempts++;
+    }
+  }
+
+  // Largest page count that allocates: double upward first so the usual case
+  // costs a few tries, then bisect. Split across event-loop turns at one
+  // allocation per turn -- constructing a 300MB memory can block for hundreds
+  // of ms while the engine zeroes it, and these plotters have watchdogs.
+  //
+  // Which attempt comes next is derived from the state alone, which is what
+  // lets the walk be suspended between any two tries.
+  function bisectNext(st) {
+    if (st.phase === "first") return 1;
+    if (st.phase === "double") {
+      if (st.lo * 2 > MAX_PAGES) {
+        st.phase = "bisect";
+        st.hi = st.lo;
+      } else {
+        return st.lo * 2;
+      }
+    }
+    if (st.lo + 1 >= st.hi) return 0;
+    return Math.floor((st.lo + st.hi) / 2);
+  }
+
+  function bisectTick(st) {
+    var n = bisectNext(st);
+    if (n === 0) { st.done(st.lo); return; }
+
+    var ok = tryOnce(st.make, n);
+    if (_verbose) say("  try " + mb(n) + " MB " + (ok ? "ok" : "FAIL"));
+
+    if (st.phase === "first") {
+      if (!ok) { st.done(0); return; }
+      st.lo = 1;
+      st.phase = "double";
+    } else if (st.phase === "double") {
+      if (ok) { st.lo = n; } else { st.hi = n; st.phase = "bisect"; }
+    } else {
+      if (ok) { st.lo = n; } else { st.hi = n; }
+    }
+
+    setTimeout(function() { bisectTick(st); }, BREATHE_MS);
+  }
+
+  function bisect(make, done) {
+    bisectTick({ phase: "first", lo: 0, hi: MAX_PAGES, make: make, done: done });
+  }
+
+  // The four shapes are not equivalent on a 32-bit engine, which is the point
+  // of asking for all of them. gui-v2 declares a 4GB maximum (Qt's
+  // QT_WASM_MAXIMUM_MEMORY default, which we never override) and a 32-bit
+  // engine cannot reserve that; if that shape allocates less than the others,
+  // the declared maximum is part of the problem on its own.
+  function shapes() {
+    return [
+      ["no declared maximum   ", _hasMemory ? function(n) {
+        return new WebAssembly.Memory({ initial: n });
+      } : null, false],
+      ["maximum 4GB (gui-v2)  ", _hasMemory ? function(n) {
+        return new WebAssembly.Memory({ initial: n, maximum: MAX_PAGES });
+      } : null, false],
+      ["maximum = initial     ", _hasMemory ? function(n) {
+        return new WebAssembly.Memory({ initial: n, maximum: n });
+      } : null, false],
+      ["plain ArrayBuffer     ", function(n) {
+        return new ArrayBuffer(n * PAGE);
+      }, true]
+    ];
+  }
+
+  // Every shape reports a line, in the same order, whether or not the engine
+  // can do it: four screenshots only read side by side if they have the same
+  // shape. A missing API must not report 0 pages either, which would be
+  // indistinguishable from an engine that refused a single page.
+  function reportShape(shape, pages) {
+    var label = shape[0];
+    if (!shape[1]) { say(label + " n/a (no WebAssembly)"); return; }
+    if (pages === 0) { say(label + " 0.0 MB (0 pages) not even one page"); return; }
+    say(label + " " + mb(pages) + " MB (" + pages + " pages)" + (shape[2] ? "  (reserve only)" : ""));
+  }
+
+  // Does growing in Emscripten-sized steps reach further than one upfront
+  // request? If so, claiming the heap up front is the wrong fix.
+  function growStep(done) {
+    if (!_hasGrow) {
+      say("grown from 50MB        n/a (no WebAssembly)");
+      done();
+      return;
+    }
+    var m;
+    try {
+      m = new WebAssembly.Memory({ initial: 800, maximum: MAX_PAGES });
+    } catch (e) {
+      say("grown from 50MB        could not even allocate the initial 50MB: " + e);
+      done();
+      return;
+    }
+    var grown = m.buffer.byteLength / PAGE;
+    var i = 0;
+    var why = "";
+
+    function finish() {
+      say("grown from 50MB        " + mb(grown) + " MB (" + grown + " pages) " + why);
+      m = null;
+      done();
+    }
+
+    function step() {
+      var stepPages = Math.max(1, Math.ceil(grown * 0.2));
+      try {
+        m.grow(stepPages);
+      } catch (e) {
+        why = String(e).slice(0, 70);
+        finish();
+        return;
+      }
+      // Read the size back rather than assuming the step landed, which also
+      // keeps the grow observable to the minifier.
+      grown = m.buffer.byteLength / PAGE;
+      if (grown >= MAX_PAGES) { why = "reached the 4GB cap"; finish(); return; }
+      i++;
+      if (i >= 200) { why = "stopped after 200 steps"; finish(); return; }
+      setTimeout(step, (i % 4 === 3) ? BREATHE_MS : 0);
+    }
+
+    step();
+  }
+
+  // Contiguous against cumulative is the most diagnostic comparison there is
+  // on a 32-bit engine, where the binding constraint is usually a contiguous
+  // free run in the address space rather than memory. It is also the only
+  // growth-shaped number the two engines without WebAssembly can produce,
+  // since an ArrayBuffer cannot grow. Nothing is released until the end, so
+  // these need a turn between them but not the full breathe.
+  function cumulativeStep(done) {
+    var blocks = [];
+    var total = 0;
+
+    function finish(why) {
+      say("cumulative 16MB blocks " + blocks.length + " blocks = " + mbBytes(total)
+        + " MB (reserve only) " + why);
+      _sink += total;
+      blocks.length = 0;
+      done();
+    }
+
+    function step() {
+      if (blocks.length >= MAX_BLOCKS) {
+        finish("reached the " + (MAX_BLOCKS * BLOCK_MB / 1024) + "GB cap");
+        return;
+      }
+      var b;
+      try {
+        b = new ArrayBuffer(BLOCK_MB * 1048576);
+      } catch (e) {
+        finish(String(e).slice(0, 70));
+        return;
+      }
+      blocks.push(b);
+      total += b.byteLength;
+      setTimeout(step, 0);
+    }
+
+    step();
+  }
+
+  // Everything above measures what the engine will hand out, which on 32-bit
+  // Linux is an anonymous mapping faulted in lazily -- contiguous address
+  // space, not RAM. Writing to it is the only way to learn what the device
+  // really has, and on the two engines with no WebAssembly it is the only
+  // honest number available.
+  //
+  // One byte per 4096 is what commits a page. One byte per 64KB wasm page
+  // would touch one OS page in sixteen and understate RSS by that much.
+  //
+  // A staircase rather than a bisect, logged before each attempt: if this
+  // takes the renderer down, the last line on the screen is the answer, and
+  // with nothing persisted the screen is the only recorder.
+  function commitStep(done) {
+    var capMb = Math.min(Math.floor(_reservePages * PAGE / 1048576), COMMIT_CAP_MB);
+    if (capMb < COMMIT_STEP_MB) {
+      say("commit nothing to commit (reserve ceiling " + capMb + " MB)");
+      done();
+      return;
+    }
+    say("commit cap " + capMb + " MB, step " + COMMIT_STEP_MB + " MB, one byte every "
+      + TOUCH_STRIDE + " B" + jsHeap());
+    var sizeMb = COMMIT_STEP_MB;
+
+    function attempt() {
+      say("commit attempting " + sizeMb + " MB ...");
+      var buf;
+      try {
+        buf = new ArrayBuffer(sizeMb * 1048576);
+      } catch (e) {
+        say("commit " + sizeMb + " MB could not even be reserved: " + String(e).slice(0, 70));
+        done();
+        return;
+      }
+      var view = new Uint8Array(buf);
+      var started = nowMs();
+      var i = 0;
+      var cksum = 0;
+      var touched = 0;
+
+      function touch() {
+        var end = Math.min(view.length, i + COMMIT_CHUNK * TOUCH_STRIDE);
+        while (i < end) {
+          view[i] = 1;
+          // Read back, so the minifier cannot drop the write. Writing 1 each
+          // time means the checksum equals the page count whenever every byte
+          // came back as it went in.
+          cksum = (cksum + view[i]) & 0x7fffffff;
+          touched++;
+          i += TOUCH_STRIDE;
+        }
+        if (i < view.length) { setTimeout(touch, 0); return; }
+
+        var ms = nowMs() - started;
+        say("commit " + sizeMb + " MB ok (" + touched + " pages, " + ms.toFixed(0)
+          + " ms, cksum " + cksum + ")" + jsHeap());
+        buf = null;
+        view = null;
+        sizeMb += COMMIT_STEP_MB;
+        if (sizeMb > capMb) {
+          say("commit reached the cap at " + capMb + " MB without failing");
+          done();
+          return;
+        }
+        // Paced so the screen stays readable, and so a step whose time jumps
+        // tenfold is visible as the device starting to thrash.
+        setTimeout(attempt, COMMIT_PAUSE_MS);
+      }
+
+      touch();
+    }
+
+    attempt();
+  }
+
+  // Five lines, so that one screenshot documents one device. The log area is
+  // 14em and the ring buffer holds 100 entries, so the whole report has to
+  // stay short enough not to evict its own header.
+  function preamble(opts) {
+    say("start; UA " + navigator.userAgent.slice(0, 90));
+    say("page " + (opts.page || "-")
+      + " uptime " + ((Date.now() - _loadedAt) / 1000).toFixed(0) + "s"
+      + " url " + window.location.pathname + window.location.search);
+    say("env wasm=" + (_hasWasm ? "yes" : "no")
+      + " memory=" + (_hasMemory ? "yes" : "no")
+      + " grow=" + (_hasGrow ? "yes" : "no")
+      + " deviceMemory=" + (navigator.deviceMemory ? navigator.deviceMemory + " GB" : "-")
+      + " cores=" + (navigator.hardwareConcurrency || "-"));
+    say("env viewport " + window.innerWidth + "x" + window.innerHeight
+      + " screen " + window.screen.width + "x" + window.screen.height
+      + " dpr " + (window.devicePixelRatio || 1)
+      + " jsHeap " + (jsHeapPair() || "-"));
+    say("notes " + ((opts.notes && opts.notes.length) ? opts.notes.join("; ") : "-"));
+  }
+
+  function run(opts) {
+    if (_running) return false;
+    opts = opts || {};
+    _running = true;
+    _verbose = !!opts.verbose;
+    _attempts = 0;
+    _sink = 0;
+    _reservePages = 0;
+    if (window.diagConsole) window.diagConsole.show();
+    setPhase("starting");
+    preamble(opts);
+
+    var list = shapes();
+    var idx = 0;
+
+    function finishRun() {
+      say("done; " + _attempts + " attempts, sink " + mbBytes(_sink) + " MB" + jsHeap());
+      _hasResult = true;
+      _running = false;
+      setPhase("idle");
+    }
+
+    function nextShape() {
+      if (idx >= list.length) {
+        setPhase("growing");
+        growStep(function() {
+          setPhase("cumulative");
+          setTimeout(function() { cumulativeStep(finishRun); }, BREATHE_MS);
+        });
+        return;
+      }
+      var shape = list[idx];
+      idx++;
+      setPhase("shape " + idx + "/" + list.length);
+      if (!shape[1]) {
+        reportShape(shape, 0);
+        setTimeout(nextShape, 0);
+        return;
+      }
+      bisect(shape[1], function(pages) {
+        reportShape(shape, pages);
+        // The ArrayBuffer ceiling is what the commit phase walks up to; it is
+        // the one shape every engine here can do.
+        if (shape[2] && pages > _reservePages) _reservePages = pages;
+        setTimeout(nextShape, BREATHE_MS);
+      });
+    }
+
+    setTimeout(nextShape, 0);
+    return true;
+  }
+
+  function runCommitted(opts) {
+    if (_running) return false;
+    if (!_hasResult) {
+      say("commit refused: measure first, so the safe numbers are on screen");
+      return false;
+    }
+    opts = opts || {};
+    _running = true;
+    if (window.diagConsole) window.diagConsole.show();
+    setPhase("committing");
+    setTimeout(function() {
+      commitStep(function() {
+        say("commit done");
+        _running = false;
+        setPhase("idle");
+      });
+    }, 0);
+    return true;
+  }
+
+  window.memProbe = {
+    // Guards against re-entry on its own rather than relying on the button
+    // being disabled: these WebViews emit ghost touchstart/click pairs.
+    run: run,
+    runCommitted: runCommitted,
+    isRunning: function() { return _running; },
+    getPhase: function() { return _phase; },
+    hasResult: function() { return _hasResult; },
+    onStateChange: function(fn) { _listener = fn; }
+  };
+
+  // A way to reach the numbers on a device where the bundle has stopped
+  // working, which is the case this probe exists for. Never on a bare load.
+  if (/[?&]memprobe=1(&|$)/.test(window.location.search)) {
+    setTimeout(function() {
+      if (window.diagConsole) window.diagConsole.show();
+      run({ page: "auto (?memprobe=1)" });
+    }, 3000);
+  }
+})();
+</script>
+
 </body>
 
 </html>
