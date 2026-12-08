@@ -297,12 +297,26 @@ Collected 2026-12-08, app 3.8.2, over HTTP from each device's own GX.
 | MFD | Engine | wasm | Largest `WebAssembly.Memory` | Largest `ArrayBuffer` | Cumulative | Grown from 50MB | Committed |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Raymarine AXIOM 12 | Chrome 106 (Android 6.0.1, rk3288) | yes | **299.9 MB** | 297.9 MB | 864.0 MB | 258.3 MB | **288 MB, no failure** |
-| Furuno TZT12F | Chrome 53 / Crosswalk 23 (Android 4.4.3) | **no** | n/a | **584.0 MB** | 592.0 MB | n/a | not run |
-| Simrad NSS12 evo3 | Chrome 69 (QtWebEngine 5.12.9, armv7l) | yes | **1024.0 MB** (engine cap) | 513.8 MB | not captured | 446.4 MB | not run |
-| Garmin GPSMAP A12 | WPE, AppleWebKit/601, Version/8.0 | **no** | n/a | **560.0 MB** | rebooted the plotter | n/a | not run |
+| Furuno TZT12F | Chrome 53 / Crosswalk 23 (Android 4.4.3) | **no** | n/a | **544.0 – 584.0 MB** | 560.0 – 592.0 MB | n/a | not obtained |
+| Simrad NSS12 evo3 | Chrome 69 (QtWebEngine 5.12.9, armv7l) | yes | **1024.0 MB** (engine cap) | 513.8 – 832.0 MB | 1840.0 MB | 446.4 MB | not obtained |
+| Garmin GPSMAP A12 | WPE, AppleWebKit/601, Version/8.0 | **no** | n/a | **560.0 – 640.4 MB** | rebooted the plotter | n/a | rebooted the plotter |
 
 Except where the last column says otherwise, these figures are reserved rather
 than committed; see the caveats below.
+
+**Ranges are two runs of the same device, not a tolerance.** Only the Raymarine
+repeated itself exactly; every other device moved between attempts, the Simrad
+by 318 MB. The wasm figures are the stable ones — `1024.0 MB` and `446.4 MB` on
+the Simrad came back identical both times — so it is the `ArrayBuffer` allocator
+that varies. Take a single reading from the other three as approximate.
+
+**The Furuno and Simrad "Committed" cells say *not obtained*, not *failed*.**
+Both reported `commit 32 MB could not even be reserved` immediately after the
+cumulative step had released 560 MB and 1840 MB respectively. That is the probe
+measuring itself: those engines had not reclaimed the memory 60ms later. The
+sequencing is now fixed — a 3s settle plus up to three retries before a refusal
+on the smallest step is believed — but **both devices need their stress test
+re-running** before anything goes in that column.
 
 Six things to take from this:
 
@@ -329,13 +343,15 @@ Six things to take from this:
      and it is why `INITIAL_MEMORY` had to come down to 128 MB. (The 864 MB is
      reserve-only; the stress test committed up to 288 MB, which is as far as
      its ceiling allowed it to go.)
-   - The **Furuno** reaches 592 MB cumulatively against 584 MB in one block, so
-     it is simply out of memory at around 590 MB.
+   - The **Furuno** reaches 560–592 MB cumulatively against 544–584 MB in one
+     block — the same number either way. It is simply out of memory at around
+     580 MB, and is the only device here that is not constrained by contiguity.
    - The **Simrad** returns exactly 1024.0 MB / 16384 pages for every wasm
      shape. That is too round to be a device limit: it is V8's own historical
-     1 GB cap on wasm memory, which Chromium 69 still had. Its real allocator
-     limit shows up in the `ArrayBuffer` figure, 513.8 MB — *lower* than what
-     the same engine will hand to wasm.
+     1 GB cap on wasm memory, which Chromium 69 still had. It is not short of
+     memory either — it accumulated 1840 MB — so like the Raymarine it is
+     contiguity-limited, at a much higher and much less stable ceiling
+     (513.8 MB on one run, 832.0 MB on the next).
    - The **Garmin** got 560.0 MB in one block and then rebooted the plotter
      rather than reporting a cumulative figure at all, see below.
 5. **Memory is not what blocks gui-v2 on the Simrad.** `WASM Memory (50MB)` is
@@ -343,11 +359,13 @@ Six things to take from this:
    for missing i64 and bulk memory, and would have had memory to spare. The
    Raymarine is therefore the only one of the four where memory is the binding
    constraint — and it is the only one where gui-v2 runs.
-6. **The Garmin does not fail an allocation — the plotter reboots.** Its run
-   produced every line up to `plain ArrayBuffer 560.0 MB`, and then the entire
-   device restarted during the `cumulative 16MB blocks` step: not a renderer
-   crash, not the browser closing, a full reboot. The other three engines raise
-   a catchable `RangeError: Array buffer allocation failed` at their limit.
+6. **The Garmin does not fail an allocation — the plotter reboots.** Not a
+   renderer crash, not the browser closing: a full device restart. The other
+   three engines raise a catchable `RangeError: Array buffer allocation failed`
+   at their limit. **Reproduced twice**, on two separate days and two builds:
+   first during the `cumulative 16MB blocks` step while it was still part of
+   **Measure**, and again as soon as the **Stress test** was armed and run,
+   which begins with that same step.
 
    This is worth treating as more than a probe result. The allocations involved
    are ordinary `new ArrayBuffer(16 * 1024 * 1024)` calls from a page the MFD
@@ -357,6 +375,9 @@ Six things to take from this:
    it is the reason the accumulating step was moved out of **Measure** and
    behind the armed **Stress test**: a diagnostic that reboots the helm must not
    be one tap away.
+
+   Its **Measure** does now complete on this device, which is the point of
+   having moved that step; only the stress test is off limits here.
 
 #### Raw output
 
@@ -411,18 +432,32 @@ Vivante GC2000:
 
 ```
 [MemProbe] start; UA Mozilla/5.0 (Linux; Android 4.4.3; NAVNET-CCIMX6SBC-MX6DQ Build/dak-4.4.3) AppleWebKit/537
-[MemProbe] page 3.8.2 Marine2 12/8/2026.1028 uptime 79s url /app/
+[MemProbe] page 3.8.2 Marine2 12/8/2026.1118 uptime 59s url /app/
 [MemProbe] env wasm=no memory=no grow=no deviceMemory=- cores=4
-[MemProbe] env viewport 1280x800 screen 1280x800 dpr 1 jsHeap 48.1/560.8 MB
+[MemProbe] env viewport 1280x800 screen 1280x800 dpr 1 jsHeap 45.2/560.8 MB
 [MemProbe] notes gui-v2 supported no; missing WASM BigInt (i64), WASM Bulk Memory, WASM Sign Extensions, WASM Memory (50MB), async/await, BigInt, bigint literal, nullish coalescing, nullish coalescing assignment, logical OR assignment, logical AND assignment, optional chaining, FinalizationRegistry; webgl webgl
 [MemProbe] no declared maximum    n/a (no WebAssembly)
 [MemProbe] maximum 4GB (gui-v2)   n/a (no WebAssembly)
 [MemProbe] maximum = initial      n/a (no WebAssembly)
-[MemProbe] plain ArrayBuffer      584.0 MB (9344 pages)  (reserve only)
+[MemProbe] plain ArrayBuffer      544.0 MB (8704 pages)  (reserve only)
 [MemProbe] grown from 50MB        n/a (no WebAssembly)
-[MemProbe] cumulative 16MB blocks 37 blocks = 592.0 MB (reserve only) RangeError: Array buffer allocation failed
-[MemProbe] done; 28 attempts, sink 2775.9 MB (JS heap 48.1/560.8 MB)
+[MemProbe] done; 28 attempts, sink 1567.9 MB (JS heap 45.2/560.8 MB)
 ```
+
+Its stress test, which is where the sequencing problem showed up:
+
+```
+[MemProbe] stress start; this can take the device down, and has rebooted a Garmin
+[MemProbe] cumulative 16MB blocks 35 blocks = 560.0 MB (reserve only) RangeError: Array buffer allocation failed
+[MemProbe] commit cap 544 MB, step 32 MB, one byte every 4096 B (JS heap 45.2/560.8 MB)
+[MemProbe] commit attempting 32 MB ...
+[MemProbe] commit 32 MB could not even be reserved: RangeError: Array buffer allocation failed
+[MemProbe] stress done
+```
+
+A device that had just handed out 560 MB cannot really be unable to find 32 MB;
+it had not released the cumulative blocks yet. An earlier run on the previous
+build reported 584.0 MB contiguous and 592.0 MB cumulative.
 
 The Furuno has no `WebAssembly` object at all, so the three memory shapes cannot
 be measured there and the plain `ArrayBuffer` is the only number available. Its
@@ -436,37 +471,58 @@ open for 15 hours:
 
 ```
 [MemProbe] start; UA Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36 (KHTML, like Gecko) QtWebEngine/5.12.9
-[MemProbe] page 3.8.2 Marine2 12/8/2026.1028 uptime 53849s url /app/?mfd_name=NSS12%20evo3&mfd_model_detail=NSS12%20evo3&lang=en&mode=day&brand=Simrad
+[MemProbe] page 3.8.2 Marine2 12/8/2026.1118 uptime 149s url /app/?mfd_name=NSS12%20evo3&mfd_model_detail=NSS12%20evo3&lang=en&mode=day&brand=Simrad
 [MemProbe] env wasm=yes memory=yes grow=yes deviceMemory=- cores=2
 [MemProbe] env viewport 1280x780 screen 1280x800 dpr 1 jsHeap 0.0/0.0 MB
 [MemProbe] notes gui-v2 supported no; missing WASM BigInt (i64), WASM Bulk Memory, nullish coalescing, nullish coalescing assignment, logical OR assignment, logical AND assignment, optional chaining, FinalizationRegistry; webgl webgl
 [MemProbe] no declared maximum    1024.0 MB (16384 pages)
 [MemProbe] maximum 4GB (gui-v2)   1024.0 MB (16384 pages)
 [MemProbe] maximum = initial      1024.0 MB (16384 pages)
-[MemProbe] plain ArrayBuffer      513.8 MB (8221 pages)  (reserve only)
+[MemProbe] plain ArrayBuffer      832.0 MB (13312 pages)  (reserve only)
 [MemProbe] grown from 50MB        446.4 MB (7143 pages) RangeError: WebAssembly.Memory.grow(): Unable to grow instance memory.
+[MemProbe] done; 118 attempts, sink 8767.8 MB (JS heap 0.0/0.0 MB)
 ```
 
-The `cumulative` and `done` lines were not captured for this device.
+```
+[MemProbe] stress start; this can take the device down, and has rebooted a Garmin
+[MemProbe] cumulative 16MB blocks 115 blocks = 1840.0 MB (reserve only) RangeError: Array buffer allocation failed
+[MemProbe] commit cap 768 MB, step 32 MB, one byte every 4096 B (JS heap 0.0/0.0 MB)
+[MemProbe] commit attempting 32 MB ...
+[MemProbe] commit 32 MB could not even be reserved: RangeError: Array buffer allocation failed
+[MemProbe] stress done
+```
+
+Same artefact as the Furuno, and more extreme — it had just released 1840 MB.
+An earlier run on the previous build reported 513.8 MB contiguous against this
+run's 832.0 MB; the wasm figures were identical across both.
 `performance.memory` exists on QtWebEngine 5.12.9 but reports zeros, so the
 `jsHeap 0.0/0.0 MB` above carries no information.
 
 Garmin GPSMAP A12, WPE, `AppleWebKit/601.1 Version/8.0`, webgl PowerVR SGX 544MP.
-**This run did not finish — the plotter rebooted during the cumulative step.**
-These lines are everything that reached the screen first:
+Its **Measure** now completes, because the accumulating step is no longer part
+of it:
 
 ```
 [MemProbe] start; UA Mozilla/5.0 (Linux; x86_64 GNU/Linux) AppleWebKit/601.1 (KHTML, like Gecko) Version/8.0 Sa
-[MemProbe] page 3.8.2 Marine2 12/8/2026.1028 uptime 35s url /app/
+[MemProbe] page 3.8.2 Marine2 12/8/2026.1118 uptime 48s url /app/
 [MemProbe] env wasm=no memory=no grow=no deviceMemory=- cores=2
 [MemProbe] env viewport 1280x723 screen 1024x640 dpr 1 jsHeap -
 [MemProbe] notes gui-v2 supported no; missing WASM BigInt (i64), WASM Bulk Memory, WASM Sign Extensions, WASM Memory (50MB), BigInt, bigint literal, nullish coalescing, nullish coalescing assignment, logical OR assignment, logical AND assignment, optional chaining, FinalizationRegistry; webgl webgl
 [MemProbe] no declared maximum    n/a (no WebAssembly)
 [MemProbe] maximum 4GB (gui-v2)   n/a (no WebAssembly)
 [MemProbe] maximum = initial      n/a (no WebAssembly)
-[MemProbe] plain ArrayBuffer      560.0 MB (8960 pages)  (reserve only)
+[MemProbe] plain ArrayBuffer      640.4 MB (10247 pages)  (reserve only)
 [MemProbe] grown from 50MB        n/a (no WebAssembly)
+[MemProbe] done; 28 attempts, sink 3585.0 MB
 ```
+
+Note the missing JS-heap suffix on the last line: this is the only engine of the
+four with no `performance.memory` at all.
+
+**Its stress test rebooted the plotter, again.** The first occurrence was on the
+previous build, where the same accumulating step was still part of **Measure**
+and the run died after `plain ArrayBuffer 560.0 MB`. Do not run the stress test
+on this device.
 
 This is the one device where the ES5 constraint is also visible in the engine
 itself: `AppleWebKit/601` is the Safari 8/9 generation, with no `WebAssembly`,
