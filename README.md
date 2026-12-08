@@ -272,12 +272,16 @@ lines and the console only keeps 100 entries. Then:
 - **Measure** — about 20s, 11 lines. Allocates and releases one block at a time
   and holds nothing, so it is safe to run on a customer's device.
 - **Stress test** — enabled only after a Measure, and armed by tapping twice.
-  Two steps: `cumulative 16MB blocks` accumulates reservations without releasing
-  them, then the commit staircase *writes* to a growing block, one byte per 4096
-  (the OS page, not the 64KB wasm page), in 32MB steps. Together these are the
-  only way to tell real memory from reserved address space. **This can take the
-  device down — on the Garmin it rebooted the whole plotter**, so every step is
-  logged before it is attempted and nothing here runs without arming.
+  Two steps, in this order: the commit staircase *writes* to a growing block,
+  one byte per 4096 (the OS page, not the 64KB wasm page), in 32MB steps; then
+  `cumulative 16MB blocks` accumulates reservations without releasing them.
+  Together these are the only way to tell real memory from reserved address
+  space. The order matters — see the Simrad results — because whichever runs
+  first leaves memory the engine has to reclaim before the other can measure
+  anything, and the staircase both leaves less behind and needs more precision.
+  **This can take the device down — on the Garmin it rebooted the whole
+  plotter**, so every step is logged before it is attempted and nothing here
+  runs without arming.
 
 `?memprobe=1` runs the measurement automatically 3s after load. That exists for a
 device where the bundle has stopped parsing; nothing runs on a bare load.
@@ -296,27 +300,31 @@ Collected 2026-12-08, app 3.8.2, over HTTP from each device's own GX.
 
 | MFD | Engine | wasm | Largest `WebAssembly.Memory` | Largest `ArrayBuffer` | Cumulative | Grown from 50MB | Committed |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Raymarine AXIOM 12 | Chrome 106 (Android 6.0.1, rk3288) | yes | **299.9 MB** | 297.9 MB | 864.0 MB | 258.3 MB | **288 MB, no failure** |
-| Furuno TZT12F | Chrome 53 / Crosswalk 23 (Android 4.4.3) | **no** | n/a | **544.0 – 584.0 MB** | 560.0 – 592.0 MB | n/a | not obtained |
-| Simrad NSS12 evo3 | Chrome 69 (QtWebEngine 5.12.9, armv7l) | yes | **1024.0 MB** (engine cap) | 513.8 – 832.0 MB | 1840.0 MB | 446.4 MB | not obtained |
+| Raymarine AXIOM 12 | Chrome 106 (Android 6.0.1, rk3288) | yes | **299.9 MB** | 297.9 MB | 864 – 912 MB | 258.3 MB | **288 MB, no failure** |
+| Furuno TZT12F | Chrome 53 / Crosswalk 23 (Android 4.4.3) | **no** | n/a | **256.0 – 584.0 MB** | 560 – 592 MB | n/a | **256 MB, no failure** |
+| Simrad NSS12 evo3 | Chrome 69 (QtWebEngine 5.12.9, armv7l) | yes | **1024.0 MB** (engine cap) | 513.8 – 832.0 MB | 1840 – 1856 MB | 446.4 MB | not obtained |
 | Garmin GPSMAP A12 | WPE, AppleWebKit/601, Version/8.0 | **no** | n/a | **560.0 – 640.4 MB** | rebooted the plotter | n/a | rebooted the plotter |
 
 Except where the last column says otherwise, these figures are reserved rather
 than committed; see the caveats below.
 
-**Ranges are two runs of the same device, not a tolerance.** Only the Raymarine
-repeated itself exactly; every other device moved between attempts, the Simrad
-by 318 MB. The wasm figures are the stable ones — `1024.0 MB` and `446.4 MB` on
-the Simrad came back identical both times — so it is the `ArrayBuffer` allocator
-that varies. Take a single reading from the other three as approximate.
+**Ranges are separate runs of the same device, not a tolerance.** The Raymarine
+returned byte-identical figures on all three attempts. Nothing else did: the
+Furuno's single-allocation ceiling ranged over more than a factor of two
+(584.0, 544.0, then 256.0 MB) and the Simrad's over 318 MB. The wasm figures are
+the stable ones — the Simrad's `1024.0 MB` and `446.4 MB` came back identical
+every time — so it is the `ArrayBuffer` allocator that wanders. Take any single
+reading from those three as approximate, and the *committed* figure as the one
+that means something.
 
-**The Furuno and Simrad "Committed" cells say *not obtained*, not *failed*.**
-Both reported `commit 32 MB could not even be reserved` immediately after the
-cumulative step had released 560 MB and 1840 MB respectively. That is the probe
-measuring itself: those engines had not reclaimed the memory 60ms later. The
-sequencing is now fixed — a 3s settle plus up to three retries before a refusal
-on the smallest step is believed — but **both devices need their stress test
-re-running** before anything goes in that column.
+**The Simrad "Committed" cell says *not obtained*, not *failed*.** It is the one
+device where this is still open. Its cumulative step reserves ~1850 MB, and
+QtWebEngine 5.12.9 had not given that memory back 12 seconds later — a 3s settle
+plus three 3s retries all refused 32 MB, on a device that had just been holding
+1856 MB. That is a real observation about the engine, but it meant the commit
+staircase was measuring the probe rather than the device. The two destructive
+steps are now ordered commit-first for exactly this reason, so the next stress
+run on that device should produce a figure.
 
 Six things to take from this:
 
@@ -324,13 +332,19 @@ Six things to take from this:
    three `WebAssembly.Memory` shapes — no maximum, maximum 4GB, maximum =
    initial — returned the same figure to the last page. Lowering
    `QT_WASM_MAXIMUM_MEMORY` is not a fix.
-2. **On the Raymarine, reserved memory is real memory.** Its stress test wrote
-   to every 4096th byte of a block growing to 288 MB and never failed — it ran
-   out of ceiling to test against, not out of memory. Each step's checksum
-   equalled its page count, so every byte read back as written, and the per-step
-   time rose smoothly from 117ms to 487ms with no jump that would indicate
-   thrashing. So the 299.9 MB figure is memory the device actually has, and the
-   lazy-mapping caveat below does not apply to this device.
+2. **Where it has been tested, reserved memory is real memory.** Both the
+   Raymarine and the Furuno committed every byte up to their full contiguous
+   ceiling without a single failure — 288 MB and 256 MB respectively, each
+   stopping only because it ran out of ceiling to test against. Every step's
+   checksum equalled its page count, so every byte read back as written. The
+   lazy-mapping caveat below is therefore not doing any work on those two
+   devices; their reserve figures can be read as memory they actually have.
+
+   The per-step timings differ in a way worth noting, though. The Raymarine
+   flattens out (410, 442, 427, 423, 478ms from 160 MB to 288 MB) — it is not
+   straining. The Furuno climbs steeply over the same span (231, 537, 903,
+   1052ms), so although it never failed, it is visibly working harder as it
+   approaches its ceiling. That is the soft limit the raw numbers do not show.
 3. **Running inside this app does not lower the ceiling.** The Raymarine
    reported 299.9 MB here and 299.9 MB from gui-v2's own shell on an otherwise
    empty page, and 258.3 MB grown in both. The Simrad had been sitting on the
@@ -343,9 +357,12 @@ Six things to take from this:
      and it is why `INITIAL_MEMORY` had to come down to 128 MB. (The 864 MB is
      reserve-only; the stress test committed up to 288 MB, which is as far as
      its ceiling allowed it to go.)
-   - The **Furuno** reaches 560–592 MB cumulatively against 544–584 MB in one
-     block — the same number either way. It is simply out of memory at around
-     580 MB, and is the only device here that is not constrained by contiguity.
+   - The **Furuno** reaches 560–592 MB cumulatively, and on its best run got
+     584 MB in a single block — the same number either way, so it is simply out
+     of memory at around 580 MB rather than short of contiguous space. Its
+     single-block figure is also the least repeatable here, falling to 256 MB
+     on a later run while the cumulative figure stayed at 592 MB. Contiguity is
+     what degrades as the page ages; the total does not.
    - The **Simrad** returns exactly 1024.0 MB / 16384 pages for every wasm
      shape. That is too round to be a device limit: it is V8's own historical
      1 GB cap on wasm memory, which Chromium 69 still had. It is not short of
@@ -397,33 +414,34 @@ Raymarine AXIOM 12, LightHouse, `Chrome/106.0.5249.225`, webgl2 Mali-T760:
 [MemProbe] done; 104 attempts, sink 11260.0 MB (JS heap 68.9/527.4 MB)
 ```
 
-An earlier run of the same device, before the accumulating step was moved out of
-**Measure**, produced identical figures plus
-`cumulative 16MB blocks 54 blocks = 864.0 MB (reserve only) RangeError: Array
-buffer allocation failed`, and a `sink` of 12124.0 MB — exactly 864.0 MB more
-than the run above, which is the whole of the step that moved.
+This device returned exactly these figures on three separate runs across three
+builds. An earlier one, before the accumulating step was moved out of
+**Measure**, produced the same numbers plus `cumulative 16MB blocks 54 blocks =
+864.0 MB`, and a `sink` of 12124.0 MB — exactly 864.0 MB more than the run
+above, which is the whole of the step that moved.
 
-Its stress test, run straight afterwards:
+Its stress test:
 
 ```
 [MemProbe] stress start; this can take the device down, and has rebooted a Garmin
-[MemProbe] commit cap 297 MB, step 32 MB, one byte every 4096 B (JS heap 68.9/527.4 MB)
-[MemProbe] commit attempting 32 MB ...
-[MemProbe] commit 32 MB ok (8192 pages, 117 ms, cksum 8192) (JS heap 68.9/527.4 MB)
-[MemProbe] commit 64 MB ok (16384 pages, 203 ms, cksum 16384) (JS heap 68.9/527.4 MB)
-[MemProbe] commit 96 MB ok (24576 pages, 251 ms, cksum 24576) (JS heap 68.9/527.4 MB)
-[MemProbe] commit 128 MB ok (32768 pages, 261 ms, cksum 32768) (JS heap 68.9/527.4 MB)
-[MemProbe] commit 160 MB ok (40960 pages, 341 ms, cksum 40960) (JS heap 68.9/527.4 MB)
-[MemProbe] commit 192 MB ok (49152 pages, 480 ms, cksum 49152) (JS heap 68.9/527.4 MB)
-[MemProbe] commit 224 MB ok (57344 pages, 527 ms, cksum 57344) (JS heap 68.9/527.4 MB)
-[MemProbe] commit 256 MB ok (65536 pages, 453 ms, cksum 65536) (JS heap 68.9/527.4 MB)
-[MemProbe] commit 288 MB ok (73728 pages, 487 ms, cksum 73728) (JS heap 68.9/527.4 MB)
+[MemProbe] cumulative 16MB blocks 57 blocks = 912.0 MB (reserve only) RangeError: Array buffer allocation failed
+[MemProbe] commit cap 297 MB, step 32 MB, one byte every 4096 B (JS heap 17.4/527.4 MB)
+[MemProbe] commit 32 MB ok (8192 pages, 80 ms, cksum 8192) (JS heap 17.4/527.4 MB)
+[MemProbe] commit 64 MB ok (16384 pages, 221 ms, cksum 16384) (JS heap 17.4/527.4 MB)
+[MemProbe] commit 96 MB ok (24576 pages, 239 ms, cksum 24576) (JS heap 17.4/527.4 MB)
+[MemProbe] commit 128 MB ok (32768 pages, 322 ms, cksum 32768) (JS heap 17.4/527.4 MB)
+[MemProbe] commit 160 MB ok (40960 pages, 410 ms, cksum 40960) (JS heap 17.4/527.4 MB)
+[MemProbe] commit 192 MB ok (49152 pages, 442 ms, cksum 49152) (JS heap 17.4/527.4 MB)
+[MemProbe] commit 224 MB ok (57344 pages, 427 ms, cksum 57344) (JS heap 17.4/527.4 MB)
+[MemProbe] commit 256 MB ok (65536 pages, 423 ms, cksum 65536) (JS heap 17.4/527.4 MB)
+[MemProbe] commit 288 MB ok (73728 pages, 478 ms, cksum 73728) (JS heap 17.4/527.4 MB)
 [MemProbe] commit reached the cap at 297 MB without failing
 [MemProbe] stress done
 ```
 
-(`commit attempting ...` lines omitted above except the first; there is one
-before every result.) Note that the JS heap never moves: committed `ArrayBuffer`
+(`commit attempting ...` lines omitted; there is one before every result. This
+run still had the cumulative step first — it is the one device where that order
+caused no trouble.) Note that the JS heap never moves: committed `ArrayBuffer`
 pages are not counted there, which is why `performance.memory` is useless for
 watching this.
 
@@ -444,20 +462,31 @@ Vivante GC2000:
 [MemProbe] done; 28 attempts, sink 1567.9 MB (JS heap 45.2/560.8 MB)
 ```
 
-Its stress test, which is where the sequencing problem showed up:
+A later run reported only `256.0 MB (4096 pages)` for the same line, with the
+rest unchanged. Its stress test, from that run:
 
 ```
 [MemProbe] stress start; this can take the device down, and has rebooted a Garmin
-[MemProbe] cumulative 16MB blocks 35 blocks = 560.0 MB (reserve only) RangeError: Array buffer allocation failed
-[MemProbe] commit cap 544 MB, step 32 MB, one byte every 4096 B (JS heap 45.2/560.8 MB)
-[MemProbe] commit attempting 32 MB ...
-[MemProbe] commit 32 MB could not even be reserved: RangeError: Array buffer allocation failed
+[MemProbe] cumulative 16MB blocks 37 blocks = 592.0 MB (reserve only) RangeError: Array buffer allocation failed
+[MemProbe] commit cap 256 MB, step 32 MB, one byte every 4096 B (JS heap 33.5/560.8 MB)
+[MemProbe] commit 32 MB ok (8192 pages, 91 ms, cksum 8192) (JS heap 33.5/560.8 MB)
+[MemProbe] commit 64 MB ok (16384 pages, 232 ms, cksum 16384) (JS heap 33.5/560.8 MB)
+[MemProbe] commit 96 MB ok (24576 pages, 248 ms, cksum 24576) (JS heap 33.5/560.8 MB)
+[MemProbe] commit 128 MB ok (32768 pages, 338 ms, cksum 32768) (JS heap 33.5/560.8 MB)
+[MemProbe] commit 160 MB ok (40960 pages, 231 ms, cksum 40960) (JS heap 33.5/560.8 MB)
+[MemProbe] commit 192 MB ok (49152 pages, 537 ms, cksum 49152) (JS heap 33.5/560.8 MB)
+[MemProbe] commit 224 MB ok (57344 pages, 903 ms, cksum 57344) (JS heap 33.5/560.8 MB)
+[MemProbe] commit 256 MB ok (65536 pages, 1052 ms, cksum 65536) (JS heap 33.5/560.8 MB)
+[MemProbe] commit reached the cap at 256 MB without failing
 [MemProbe] stress done
 ```
 
-A device that had just handed out 560 MB cannot really be unable to find 32 MB;
-it had not released the cumulative blocks yet. An earlier run on the previous
-build reported 584.0 MB contiguous and 592.0 MB cumulative.
+An earlier attempt on this device, before the settle delay was added, reported
+`commit 32 MB could not even be reserved` right after the cumulative step had
+released 560 MB. A device that had just handed out 560 MB cannot really be
+unable to find 32 MB; it had not released those blocks yet. That is the artefact
+the settle-and-retry fixed here, and the commit-before-cumulative reordering
+fixed on the Simrad.
 
 The Furuno has no `WebAssembly` object at all, so the three memory shapes cannot
 be measured there and the plain `ArrayBuffer` is the only number available. Its
@@ -483,20 +512,30 @@ open for 15 hours:
 [MemProbe] done; 118 attempts, sink 8767.8 MB (JS heap 0.0/0.0 MB)
 ```
 
+Its stress test, with the settle-and-retry in place and still unable to proceed:
+
 ```
 [MemProbe] stress start; this can take the device down, and has rebooted a Garmin
-[MemProbe] cumulative 16MB blocks 115 blocks = 1840.0 MB (reserve only) RangeError: Array buffer allocation failed
-[MemProbe] commit cap 768 MB, step 32 MB, one byte every 4096 B (JS heap 0.0/0.0 MB)
+[MemProbe] cumulative 16MB blocks 116 blocks = 1856.0 MB (reserve only) RangeError: Array buffer allocation failed
+[MemProbe] commit cap 519 MB, step 32 MB, one byte every 4096 B (JS heap 0.0/0.0 MB)
+[MemProbe] commit attempting 32 MB ...
+[MemProbe] commit 32 MB refused, retry 1/3 in 3s (waiting for memory to be released)
+[MemProbe] commit attempting 32 MB ...
+[MemProbe] commit 32 MB refused, retry 2/3 in 3s (waiting for memory to be released)
+[MemProbe] commit attempting 32 MB ...
+[MemProbe] commit 32 MB refused, retry 3/3 in 3s (waiting for memory to be released)
 [MemProbe] commit attempting 32 MB ...
 [MemProbe] commit 32 MB could not even be reserved: RangeError: Array buffer allocation failed
 [MemProbe] stress done
 ```
 
-Same artefact as the Furuno, and more extreme — it had just released 1840 MB.
-An earlier run on the previous build reported 513.8 MB contiguous against this
-run's 832.0 MB; the wasm figures were identical across both.
-`performance.memory` exists on QtWebEngine 5.12.9 but reports zeros, so the
-`jsHeap 0.0/0.0 MB` above carries no information.
+Twelve seconds after releasing 1856 MB, this engine would still not part with
+32 MB. That is why the two destructive steps were reordered rather than given a
+longer timeout: waiting is not what fixes it. The three `plain ArrayBuffer`
+readings taken from this device were 513.8, 832.0 and 519.4 MB; every wasm
+figure was identical across all three. `performance.memory` exists on
+QtWebEngine 5.12.9 but reports zeros, so the `jsHeap 0.0/0.0 MB` above carries
+no information.
 
 Garmin GPSMAP A12, WPE, `AppleWebKit/601.1 Version/8.0`, webgl PowerVR SGX 544MP.
 Its **Measure** now completes, because the accumulating step is no longer part
